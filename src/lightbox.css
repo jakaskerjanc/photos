@@ -196,3 +196,12 @@
     display: none;
   }
 }
+
+/* The library hides a slide's image until it has fully loaded. Showing it right away lets browsers paint
+   progressive images (such as JPEG XL) as they download, so the spinner would only sit on top of them. */
+.yarl__root .yarl__slide_image_loading {
+  opacity: 1;
+}
+.yarl__root .yarl__slide_loading {
+  display: none;
+}
