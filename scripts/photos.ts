@@ -1,8 +1,11 @@
 import type { Stats } from "node:fs";
-import { copyFile, rename, rm, stat, utimes } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { copyFile, mkdtemp, readFile, rename, rm, stat, utimes } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
+import { promisify } from "node:util";
 import { exiftool } from "exiftool-vendored";
-import sharp from "sharp";
+import sharp, { type Sharp } from "sharp";
 import { type CaptureDate, cameraName, captureDate, exposureSettings } from "./exif";
 
 // Grid rows are about 280px tall, so a portrait photo is shown around 190px wide and a landscape one around
@@ -105,6 +108,46 @@ async function stripMetadata(path: string) {
   });
 }
 
+const execFileAsync = promisify(execFile);
+
+// A source image that can be opened with sharp any number of times. Call close() when done with it.
+type OpenedSource = { open: () => Sharp; close: () => Promise<void> };
+
+// sharp's prebuilt libvips can't read JPEG XL (or PPM), so those files are decoded to a temporary 8-bit PPM with
+// libjxl's `djxl` command (which applies the file's rotation) and handed to sharp as raw pixels.
+// Set DJXL to use another binary.
+async function openJxl(sourcePath: string): Promise<OpenedSource> {
+  const directory = await mkdtemp(join(tmpdir(), "jxl-"));
+  const decodedPath = join(directory, "decoded.ppm");
+  const close = () => rm(directory, { recursive: true, force: true });
+  try {
+    await execFileAsync(process.env.DJXL || "djxl", [sourcePath, decodedPath, "--quiet", "--bits_per_sample=8"], { maxBuffer: 1 << 24 });
+  } catch (error) {
+    await close();
+    const { code, stderr } = error as { code?: unknown; stderr?: string };
+    throw new Error(
+      code === "ENOENT"
+        ? "djxl is needed to read JPEG XL files (install libjxl-tools, or set DJXL to its path)"
+        : `djxl failed: ${stderr?.trim() || String(error)}`,
+    );
+  }
+  try {
+    const ppm = await readFile(decodedPath);
+    const header = /^P6\s+(\d+)\s+(\d+)\s+255\s/.exec(ppm.subarray(0, 64).toString("latin1"));
+    if (!header) throw new Error("unexpected decoder output");
+    const [headerLength, width, height] = [header[0].length, Number(header[1]), Number(header[2])];
+    const pixels = ppm.subarray(headerLength);
+    return { open: () => sharp(pixels, { raw: { width, height, channels: 3 } }), close: async () => {} };
+  } finally {
+    await close();
+  }
+}
+
+async function openSource(sourcePath: string): Promise<OpenedSource> {
+  if (extname(sourcePath).toLowerCase() === ".jxl") return openJxl(sourcePath);
+  return { open: () => sharp(sourcePath, { autoOrient: true }), close: async () => {} };
+}
+
 // Read from the smallest thumbnail rather than the source: it is fast and is already rotated.
 async function placeholderFor(thumbnailPath: string) {
   const preview = await sharp(thumbnailPath)
@@ -124,12 +167,14 @@ async function readDetails(sourcePath: string) {
   }
 }
 
-async function readDisplayedSize(sourcePath: string) {
-  const { autoOrient } = await sharp(sourcePath).metadata();
-  if (!(autoOrient.width > 0 && autoOrient.height > 0)) {
+async function readDisplayedSize(open: () => Sharp) {
+  const { width, height, autoOrient } = await open().metadata();
+  // Raw (decoded JPEG XL) input has no orientation to apply, so its own size is the displayed size.
+  const size = autoOrient ?? { width, height };
+  if (!(size.width > 0 && size.height > 0)) {
     throw new Error("missing dimensions");
   }
-  return autoOrient;
+  return size as { width: number; height: number };
 }
 
 // The 1.91:1 size that Facebook, LinkedIn, X and chat apps show in link previews.
@@ -139,24 +184,45 @@ export const linkPreviewSize = { width: 1200, height: 630 };
 export async function writeLinkPreview(sourcePath: string, outputPath: string) {
   const source = await stat(sourcePath);
   if (await outputIsCurrent(source, outputPath)) return;
-  await writeOutput(source, outputPath, (temporaryPath) =>
-    sharp(sourcePath, { autoOrient: true })
-      .resize(linkPreviewSize.width, linkPreviewSize.height, { fit: "cover" })
-      .jpeg({ quality: 82, mozjpeg: true })
-      .toFile(temporaryPath),
-  );
+  const { open, close } = await openSource(sourcePath);
+  try {
+    await writeOutput(source, outputPath, (temporaryPath) =>
+      open()
+        .resize(linkPreviewSize.width, linkPreviewSize.height, { fit: "cover" })
+        .jpeg({ quality: 82, mozjpeg: true })
+        .toFile(temporaryPath),
+    );
+  } finally {
+    await close();
+  }
 }
 
 export async function processPhoto(
   sourcePath: string,
   directories: PhotoOutputDirectories,
 ): Promise<ProcessedPhoto | { skipped: string }> {
+  let opened: OpenedSource | undefined;
   let size: { width: number; height: number };
   try {
-    size = await readDisplayedSize(sourcePath);
+    opened = await openSource(sourcePath);
+    size = await readDisplayedSize(opened.open);
   } catch (error) {
+    await opened?.close();
     return { skipped: `image could not be read: ${(error as Error).message}` };
   }
+  try {
+    return await processReadablePhoto(sourcePath, directories, opened.open, size);
+  } finally {
+    await opened.close();
+  }
+}
+
+async function processReadablePhoto(
+  sourcePath: string,
+  directories: PhotoOutputDirectories,
+  open: () => Sharp,
+  size: { width: number; height: number },
+): Promise<ProcessedPhoto> {
 
   const source = await stat(sourcePath);
   const fileName = basename(sourcePath);
@@ -175,7 +241,7 @@ export async function processPhoto(
     // Decoding a large source is most of the work, so it is decoded once, at the largest thumbnail's size
     // (rotated and converted to sRGB like a direct resize), and every thumbnail is scaled from that.
     const largest = thumbnails[thumbnails.length - 1];
-    const { data, info } = await sharp(sourcePath, { autoOrient: true })
+    const { data, info } = await open()
       .resize(largest.width, largest.height, { fit: "fill" })
       .raw()
       .toBuffer({ resolveWithObject: true });

@@ -4,7 +4,7 @@ import { extname, join } from "node:path";
 import type { GalleryAlbum } from "../src/gallery";
 import { albumNotesFileName, parseAlbumNotes } from "./album-notes";
 
-const supportedExtensions = new Set([".jpg", ".jpeg", ".png", ".webp", ".avif"]);
+const supportedExtensions = new Set([".jpg", ".jpeg", ".png", ".webp", ".avif", ".jxl"]);
 
 export type AlbumSource = Pick<GalleryAlbum, "slug" | "title"> & {
   directory: string;
