@@ -10,6 +10,7 @@ Put supported image files in [`photos`](./photos):
 - `.png`
 - `.webp`
 - `.avif`
+- `.jxl` (JPEG XL; needs libjxl's `djxl` command: `apt install libjxl-tools` or `brew install jpeg-xl`, or set the `DJXL` environment variable to its path. Browsers without JPEG XL support can't show the full-size photo)
 
 The build automatically scans that folder and writes the gallery manifest. It generates 320px, 480px, 640px and 960px wide WebP thumbnails for normal images; the browser picks the smallest one that is sharp at the photo's displayed size and the screen's pixel density. Panoramas (aspect ratio of at least 2:1) receive thumbnails sized for 480px and 960px display heights, capped at 6144px wide. Each photo also gets a 12px preview, inlined in the manifest, that is shown blurred while its thumbnail loads. Opening a photo loads its original file from `public/photos/full`; the lightbox's thumbnail strip reuses the grid thumbnails. Thumbnails are WebP quality 76, except for photos whose files are already very small for their resolution (under 0.3 bits per pixel): those are already heavily compressed, so their thumbnails use quality 90 to avoid losing what detail is left.
 
